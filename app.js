@@ -364,6 +364,11 @@
     return `<section class="card stack"><h2>${T("Statement upload", "Upload statement")}</h2>
       <div class="sub sm">${T("PhonePe / Paytm statement PDF podunga. Ella transactions-um bank-oda serum. Already irukkurathu thirumba serathu.", "Add a PhonePe or Paytm statement PDF. Every payment is added with its bank; ones already saved are not added twice.")}</div>
       <label class="btn pri block">${icon("upload")} ${T("PDF select pannu", "Choose PDF")}<input type="file" id="pdf" accept="application/pdf" hidden></label></section>
+    <section class="card stack"><h2>${T("Screenshot / photo upload", "Screenshot / photo upload")}</h2>
+      <div class="sub sm">${T("PhonePe, Paytm, GPay history illa bank SMS screenshot podunga. Gemini athai padichu transactions-a edukkum; import pannura munnaadi neenga check pannalaam.", "Add screenshots of PhonePe, Paytm or GPay history, or bank SMS. Gemini reads them; you check the list before importing.")}</div>
+      ${!(A && A.apk && A.apk() >= 2) && A ? `<div class="alert warn sm">${T("Photo select panna puthu APK (v12) venum.", "Picking photos needs the new APK (v12).")}</div>` : ""}
+      ${S.settings.geminiKey ? `<label class="btn block">${icon("upload")} ${T("Photos select pannu", "Choose photos")}<input type="file" id="imgs" accept="image/*" multiple hidden></label>`
+        : `<div class="alert sm">${T("Ithukku Gemini API key venum (keezha podunga).", "This needs a Gemini API key (below).")}</div>`}</section>
     <section class="card stack"><h2>Banks</h2>
       ${S.banks.map((b, i) => `<div class="item">${av(b.name)}<div class="main t">${esc(b.name)}</div><input type="color" value="${b.color}" data-col="${i}" style="width:38px;height:38px;border:0;background:none"><button class="icon-btn" data-rm="${i}">${icon("trash")}</button></div>`).join("")}
       <div class="row"><input class="input" id="newBank" placeholder="${T("Puthu bank peru", "New bank name")}" style="flex:1"><button class="btn" id="addBank">${icon("plus")}</button></div></section>
@@ -382,6 +387,125 @@
       <button class="btn danger" id="wipe">${T("Ella data-vum delete", "Delete all data")}</button></section>
     <div class="xs sub" style="text-align:center">Bank Protect · v${A && A.version ? A.version() : "web"} · ${T("data unga phone-la mattum", "data stays on your phone")}</div>`;
   }
+
+  // ---------------- Screenshot import (Gemini reads the picture) ----------------
+  function shrink(src) {
+    return new Promise((ok, bad) => {
+      const im = new Image();
+      im.onload = () => {
+        const k = Math.min(1, 1600 / Math.max(im.width, im.height));
+        const c = document.createElement("canvas");
+        c.width = Math.round(im.width * k); c.height = Math.round(im.height * k);
+        c.getContext("2d").drawImage(im, 0, 0, c.width, c.height);
+        ok(c.toDataURL("image/jpeg", 0.85).split(",")[1]);
+      };
+      im.onerror = () => bad(new Error("image"));
+      im.src = src;
+    });
+  }
+  const fileUrl = f => new Promise(ok => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(f); });
+
+  async function readShot(b64) {
+    const today = new Date();
+    const banks = bankNames().concat(["SBI"]).filter((v, i, a) => a.indexOf(v) === i);
+    const prompt = `Today is ${dkey(today.getTime())} (${today.toDateString()}). This is a screenshot from a UPI payments app (PhonePe, Paytm, GPay) or bank SMS.
+List every COMPLETED transaction you can see. Skip failed, pending or declined ones, offers and ads.
+For each give: date "YYYY-MM-DD" (turn "Yesterday", "2 hours ago", "05 Dec" into a real date using today), time "HH:MM" 24h or "" if not shown,
+type "out" for paid/sent/debited or "in" for received/credited, amount as a number, party (the name shown), app ("PhonePe","Paytm","GPay" or "Bank SMS"),
+bank: the account used, only if shown by text or logo. Choose from: ${banks.join(", ")}. Logo hints: Kotak = navy blue infinity mark; Airtel Payments Bank = red logo;
+Jio Payments Bank = yellow/orange "Jio" circle; SBI = bright blue circle with keyhole. Use "" if unsure.
+Answer with a JSON array only, like [{"date":"2026-12-08","time":"20:14","type":"in","amount":100,"party":"Ravi","app":"PhonePe","bank":"Kotak"}].`;
+    const body = JSON.stringify({ contents: [{ role: "user", parts: [{ inline_data: { mime_type: "image/jpeg", data: b64 } }, { text: prompt }] }],
+      generationConfig: { temperature: 0, responseMimeType: "application/json" } });
+    const hdr = { "content-type": "application/json", "x-goog-api-key": S.settings.geminiKey };
+    let last = "";
+    for (const m of ["gemini-flash-latest", "gemini-flash-lite-latest"]) {
+      const r = await httpRetry("https://generativelanguage.googleapis.com/v1beta/models/" + m + ":generateContent", hdr, body);
+      if (r.code === 404) { last = "model " + m; continue; }
+      let j = {}; try { j = JSON.parse(r.text); } catch (e) {}
+      if (r.code !== 200) throw new Error("Gemini " + r.code + ": " + ((j.error && j.error.message) || r.text.slice(0, 160)));
+      const c = (j.candidates || [])[0];
+      const txt = c && c.content ? (c.content.parts || []).filter(p => !p.thought).map(p => p.text || "").join("") : "";
+      const arr = JSON.parse(txt.replace(/^```json|```$/g, "").trim() || "[]");
+      return Array.isArray(arr) ? arr : [];
+    }
+    throw new Error("Gemini: " + last);
+  }
+
+  async function importImages(urls) {
+    if (!S.settings.geminiKey) { toast(T("Muthalla More-la Gemini key podunga", "Add a Gemini key in More first")); go("more"); return; }
+    const items = [];
+    for (let i = 0; i < urls.length; i++) {
+      toast(T("Photo " + (i + 1) + "/" + urls.length + " padikkiren…", "Reading photo " + (i + 1) + "/" + urls.length + "…"));
+      try {
+        const rows = await readShot(await shrink(urls[i]));
+        rows.forEach(x => {
+          const amount = parseFloat(String(x.amount).replace(/[^0-9.]/g, ""));
+          const d = /^\d{4}-\d{2}-\d{2}$/.test(x.date || "") ? x.date : dkey(Date.now());
+          const tm = /^\d{1,2}:\d{2}$/.test(x.time || "") ? x.time : "";
+          if (!(amount > 0) || (x.type !== "in" && x.type !== "out")) return;
+          const time = new Date(d + "T" + (tm ? tm.padStart(5, "0") : "12:00") + ":00").getTime();
+          let bank = Statement.canon(x.bank || "") || (bankNames().includes(x.bank) ? x.bank : "");
+          items.push({ id: "img-" + d + (tm || "") + "-" + x.type + "-" + amount + "-" + String(x.party || "").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 12),
+            time, exact: !!tm, type: x.type, amount, party: String(x.party || "").trim(), bank, app: ["PhonePe", "Paytm", "GPay"].includes(x.app) ? x.app : "Other", source: "photo" });
+        });
+      } catch (e) { toast(String(e.message || e)); return; }
+    }
+    // the same payment in several screenshots: keep one
+    const seen = new Set(), uniq = items.filter(t => !seen.has(t.id) && seen.add(t.id));
+    previewPhotos(uniq);
+  }
+
+  /**
+   * Which photo items are already saved (statement, earlier photo or by hand)?
+   * PhonePe can show a different name than the statement, so items are matched by
+   * type + amount + day; a matching name or close time is preferred, and each saved entry is used once.
+   */
+  function markDuplicates(list) {
+    const norm = s => (s || "").toLowerCase().replace(/[^a-z0-9]/g, "").replace(/^(bankaccount|account)?x*/, "");
+    const used = new Set();
+    const score = (x, t) => (norm(x.party) && norm(t.party) && norm(x.party).slice(0, 5) === norm(t.party).slice(0, 5) ? 2 : 0)
+      + (t.exact && x.exact && Math.abs(x.time - t.time) < 20 * 60000 ? 2 : 0);
+    const out = new Map();
+    // best matches first
+    const pairs = [];
+    list.forEach((t, i) => S.txns.forEach(x => {
+      if (x.id === t.id) pairs.push([i, x, 9]);
+      else if (x.type === t.type && Math.abs(x.amount - t.amount) < .5 && dkey(x.time) === dkey(t.time)) pairs.push([i, x, score(x, t)]);
+    }));
+    pairs.sort((a, b) => b[2] - a[2]);
+    for (const [i, x] of pairs) { if (out.has(i) || used.has(x.id)) continue; out.set(i, x); used.add(x.id); }
+    return list.map((t, i) => out.has(i));
+  }
+
+  function previewPhotos(list) {
+    if (!list.length) { toast(T("Photo-la transactions kidaikkala", "No transactions found in the photos")); return; }
+    const dupFlags = markDuplicates(list);
+    const rows = list.map((t, i) => ({ t, dup: dupFlags[i] }));
+    const opts = n => bankNames().concat(["SBI"]).filter((v, i, a) => a.indexOf(v) === i).map(b => `<option ${b === n ? "selected" : ""}>${esc(b)}</option>`).join("");
+    sheet(`<h3>${T("Photo-la kidaichathu", "Found in photos")}</h3>
+      <div class="sub sm">${rows.length} ${T("transactions", "transactions")} · ${rows.filter(r => r.dup).length} ${T("already irukku (tick illa)", "already saved (unticked)")}</div>
+      <div class="stack" style="margin-top:10px">${rows.map((r, i) => `<div class="card" style="padding:10px 12px">
+        <div class="row"><input type="checkbox" data-inc="${i}" ${r.dup ? "" : "checked"} style="width:20px;height:20px">
+          <div style="flex:1"><div class="t">${esc(r.t.party || (r.t.type === "in" ? T("Vanthathu", "Received") : "Payment"))}</div>
+          <div class="xs sub">${fmt(r.t.time, { day: "numeric", month: "short" })}${r.t.exact ? ", " + timeOf(r.t.time) : ""} · ${esc(r.t.app)}${r.dup ? " · " + T("already irukku", "already saved") : ""}</div></div>
+          <div class="num ${r.t.type === "in" ? "amt-in" : "amt-out"}">${r.t.type === "in" ? "+" : "−"}${inr(r.t.amount)}</div></div>
+        <select class="input" data-pb="${i}" style="margin-top:8px">${r.t.bank ? "" : `<option value="">${T("Bank theriyala → andha naal bank", "Bank unknown → that day's bank")}</option>`}${opts(r.t.bank)}</select></div>`).join("")}</div>
+      <div class="alert sm" style="margin-top:10px">${T("Gemini thappa padichirukkalaam. Amount, bank sari-a-nu paathuttu import pannunga.", "Gemini can misread. Check amounts and banks before importing.")}</div>
+      <button class="btn pri block" id="phImp" style="margin-top:12px">${T("Tick pannathai import pannu", "Import ticked")}</button>`);
+    $("#phImp").onclick = () => {
+      let n = 0;
+      rows.forEach((r, i) => {
+        if (!document.querySelector(`[data-inc="${i}"]`).checked) return;
+        const b = document.querySelector(`[data-pb="${i}"]`).value;
+        r.t.bank = b || bankForDay(r.t.time);
+        if (S.txns.some(x => x.id === r.t.id)) r.t.id += "-" + uid();
+        S.txns.push(r.t); n++;
+      });
+      save(); closeSheet(); toast(T(n + " transactions serthutten", n + " transactions added")); go("home");
+    };
+  }
+  window.importImageUrls = urls => { go("more"); importImages(urls); };
 
   // ---------------- Statement import ----------------
   async function importPdf(file) {
@@ -495,6 +619,7 @@
   // ---------------- Sheet / toast ----------------
   function sheet(html) {
     closeSheet();
+    $("#toast").classList.remove("show");
     const sc = document.createElement("div"); sc.className = "scrim"; sc.onclick = closeSheet;
     const sh = document.createElement("div"); sh.className = "sheet"; sh.innerHTML = `<div class="grab"></div>${html}`;
     document.body.append(sc, sh);
@@ -562,6 +687,7 @@
     on("#remTime", "change", e => { S.settings.reminder.time = e.target.value || "08:00"; save(); armReminder(); toast(T("Reminder " + S.settings.reminder.time + "-ku", "Reminder at " + S.settings.reminder.time)); });
     // More
     on("#pdf", "change", e => { const f = e.target.files[0]; if (f) importPdf(f); e.target.value = ""; });
+    on("#imgs", "change", async e => { const fs = [...e.target.files]; e.target.value = ""; if (fs.length) importImages(await Promise.all(fs.map(fileUrl))); });
     on("[data-col]", "change", e => { S.banks[+e.target.dataset.col].color = e.target.value; save(); render(); });
     on("[data-rm]", "click", e => {
       const b = S.banks[+e.currentTarget.dataset.rm];

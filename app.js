@@ -632,6 +632,12 @@
   }
   }
   migrate();
+  // Tell the person once when the screens were updated in the background
+  try {
+    const ver = A && A.version ? A.version() : 0, seen = +(localStorage.getItem("bp_seen_v") || 0);
+    if (ver && seen && ver > seen) setTimeout(() => toast(T("Update aayiduchu: v" + ver, "Updated to v" + ver)), 800);
+    if (ver) localStorage.setItem("bp_seen_v", String(ver));
+  } catch (e) {}
   // A newer version of these screens was downloaded: use it now if nothing is open, else on next start
   window.onUpdateReady = v => {
     toast(T("Puthu update ready (v" + v + ")", "Update ready (v" + v + ")"));
